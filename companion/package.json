@@ -3,16 +3,28 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local companion process that runs the Claude Agent SDK on behalf of the Monkey Chrome extension, so the user's Pro/Max plan funds usage.",
+  "description": "Local companion & MCP server that lets agents control and rewrite web pages via the Monkey Chrome extension.",
+  "bin": {
+    "monkey-mcp": "./mcp-browser.js"
+  },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "mcp": "node mcp-browser.js",
+    "list-models": "node list-models.js"
   },
   "engines": {
     "node": ">=18"
   },
   "packageManager": "pnpm@11.1.2",
+  "pnpm": {
+    "onlyBuiltDependencies": ["sqlite3"]
+  },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.1.0",
+    "@cursor/sdk": "^1.0.13",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "typebox": "^1.4.8",
     "zod": "^3.23.8"
   }
 }

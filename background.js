@@ -11,7 +11,18 @@ import {
   getModel,
   getAuthMode,
   getCompanionUrl,
+  getCompanionProvider,
+  getCursorApiKey,
+  getMcpBridgeEnabled,
 } from "./lib/storage.js";
+import { resolveRequestModel, isCursorOnlyModel } from "./lib/models.js";
+
+const STORAGE_KEY = "monkey.v1";
+
+async function readMonkeyState() {
+  const s = await chrome.storage.local.get(STORAGE_KEY);
+  return s[STORAGE_KEY] || {};
+}
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 
@@ -239,7 +250,11 @@ async function agentTurnApi({ userText, history, onEvent, ctx, modelOverride }) 
   const { tabId, origin, url } = ctx;
   const apiKey = await getApiKey();
   let model = modelOverride || (await getModel());
-  if (API_MODEL_BY_ALIAS[model]) model = API_MODEL_BY_ALIAS[model];
+  if (API_MODEL_BY_ALIAS[model]) {
+    model = API_MODEL_BY_ALIAS[model];
+  } else if (!String(model).startsWith("claude-")) {
+    model = API_MODEL_BY_ALIAS.sonnet;
+  }
 
   const messages = [...(history || []), { role: "user", content: userText }];
   while (true) {
@@ -294,26 +309,57 @@ async function agentTurnApi({ userText, history, onEvent, ctx, modelOverride }) 
   }
 }
 
-// ---- Companion mode: SSE bridge to the Node Agent SDK process ----
+// ---- Companion & MCP Bridge: persistent SSE connection to the local Node server ----
 //
-// One persistent SSE connection per side-panel session. When the SDK invokes
-// an MCP tool, the companion emits a tool-request event; we run runTool() against
-// the active tab and POST the result back.
+// Shared singleton connection owned by the service worker. Keeps listening for
+// `tool-request` events from external MCP agents even when the side panel is
+// closed, and also serves side-panel companion chat turns when open.
 
 class CompanionConnection {
-  constructor(baseUrl, onEvent, onSession) {
+  constructor(baseUrl) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
-    this.onEvent = onEvent;
-    this.onSession = onSession; // (origin, sessionId) => void
+    this.onEvent = null;
+    this.onSession = null; // (origin, sessionId, provider) => void
     this.abort = null;
     this.connected = false;
-    this.turnPromise = null;
+    this.connecting = null;
     this.resolveTurn = null;
+    /** resolvers for every turn currently awaiting an outcome (steering can overlap turns) */
+    this.pendingTurns = new Set();
     this.ctx = null;
+    this.provider = null;
+    this.heartbeat = null;
+    this.reconnectTimer = null;
+    this.backoffMs = 2000;
+    this.lastError = null;
+  }
+
+  setBaseUrl(baseUrl) {
+    const normalized = String(baseUrl || "http://127.0.0.1:7878").replace(/\/$/, "");
+    if (normalized !== this.baseUrl) {
+      this.close();
+      this.baseUrl = normalized;
+    }
+  }
+
+  _emit(ev) {
+    if (typeof this.onEvent === "function") {
+      try { this.onEvent(ev); } catch {}
+    }
+  }
+
+  /** Resolve every awaited turn (turn-end / error / steered-ack). */
+  _resolveTurns() {
+    const resolvers = [...this.pendingTurns];
+    this.pendingTurns.clear();
+    this.resolveTurn = null;
+    for (const res of resolvers) { try { res(); } catch {} }
   }
 
   log(level, message, data) {
-    console.log(`[monkey-ext] ${level} ${message}`, data ?? "");
+    if (level === "error") console.warn(`[monkey-ext] ${level} ${message}`, data ?? "");
+    else console.log(`[monkey-ext] ${level} ${message}`, data ?? "");
+    if (!this.connected && level !== "info") return;
     // Fire-and-forget to companion /log so everything ends up in one file.
     fetch(`${this.baseUrl}/log`, {
       method: "POST",
@@ -322,7 +368,15 @@ class CompanionConnection {
     }).catch(() => {});
   }
 
-  async ensureConnected() {
+  async ensureConnected({ quiet = false } = {}) {
+    if (this.connecting) return this.connecting;
+    this.connecting = this._doConnect({ quiet }).finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  async _doConnect({ quiet = false } = {}) {
     // Verify the SSE is still alive on the companion side. If our local flag
     // says connected but the companion sees no client, the SW was torn down
     // and silently killed the fetch — reconnect.
@@ -330,44 +384,59 @@ class CompanionConnection {
       try {
         const r = await fetch(`${this.baseUrl}/health`);
         const j = await r.json();
-        if (j && j.connected) return;
-        this.log("warn", "companion sees no SSE client — reconnecting");
+        if (j && j.connected) return true;
+        if (!quiet) this.log("warn", "companion sees no SSE client — reconnecting");
         this.connected = false;
         if (this.abort) { try { this.abort.abort(); } catch {} }
       } catch (e) {
-        this.log("warn", "health check failed; will reconnect", { msg: e.message });
+        if (!quiet) this.log("warn", "health check failed; will reconnect", { msg: e.message });
         this.connected = false;
       }
     }
-    this.log("info", "connecting to companion", { url: this.baseUrl });
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (!quiet) this.log("info", "connecting to companion/MCP bridge", { url: this.baseUrl });
     const ac = new AbortController();
     this.abort = ac;
     let resp;
     try {
       resp = await fetch(`${this.baseUrl}/events`, { signal: ac.signal });
     } catch (e) {
-      this.log("error", "cannot reach companion", { msg: e.message });
+      this.lastError = e.message;
+      if (!quiet) this.log("error", "cannot reach companion", { msg: e.message });
       throw new Error(`cannot reach companion at ${this.baseUrl}: ${e.message}`);
     }
     if (!resp.ok || !resp.body) {
-      this.log("error", "events returned non-200", { status: resp.status });
+      this.lastError = `HTTP ${resp.status}`;
+      if (!quiet) this.log("error", "events returned non-200", { status: resp.status });
       throw new Error(`companion /events returned HTTP ${resp.status}`);
     }
     this.connected = true;
-    this.log("info", "SSE connected");
-    // Heartbeat so the SW stays alive between turns. /health is cheap and
-    // counts as activity that keeps the service worker from going idle.
+    this.backoffMs = 2000;
+    this.lastError = null;
+    this.log("info", "SSE bridge connected");
+    // Heartbeat so the SW stays alive between tool calls/turns.
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = setInterval(() => {
       fetch(`${this.baseUrl}/health`).catch(() => {});
     }, 20000);
     this._readLoop(resp.body.getReader()).catch((e) => {
+      const wasAborted = ac.signal.aborted;
       this.connected = false;
-      this.log("error", "SSE stream ended", { msg: e.message });
       if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
-      this.onEvent({ type: "error", message: `companion stream ended: ${e.message}` });
-      if (this.resolveTurn) { this.resolveTurn(); this.resolveTurn = null; }
+      if (!wasAborted) {
+        this.lastError = e.message;
+        this.log("warn", "SSE stream ended", { msg: e.message });
+        if (this.pendingTurns.size > 0) {
+          this._emit({ type: "error", message: `companion stream ended: ${e.message}` });
+        }
+        this._resolveTurns();
+        scheduleBridgeReconnect();
+      }
     });
+    return true;
   }
 
   async _readLoop(reader) {
@@ -375,7 +444,7 @@ class CompanionConnection {
     let buf = "";
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) throw new Error("Connection closed");
       buf += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -390,19 +459,23 @@ class CompanionConnection {
   async _handle(ev) {
     this.log("debug", `sse-event ${ev.event}`, ev.data);
     if (ev.event === "assistant-text") {
-      this.onEvent({ type: "assistant_text", text: ev.data.text });
+      this._emit({ type: "assistant_text", text: ev.data.text });
     } else if (ev.event === "tool-request") {
       const { id, name, input } = ev.data;
-      this.onEvent({ type: "tool_use", name, input });
+      this._emit({ type: "tool_use", name, input });
       let result;
       try {
-        result = await runTool(name, input || {}, this.ctx);
+        // Use active side-panel ctx only during a live side-panel turn; for
+        // external MCP tool calls, pass {} so runTool resolves input.tabId or
+        // the currently active browser tab dynamically.
+        const toolCtx = this.pendingTurns.size > 0 && this.ctx ? this.ctx : {};
+        result = await runTool(name, input || {}, toolCtx);
         this.log("info", `tool ${name} ok`, { id });
       } catch (e) {
         result = { error: String(e && e.message || e) };
         this.log("error", `tool ${name} threw`, { id, msg: e.message });
       }
-      this.onEvent({ type: "tool_result", name, result });
+      this._emit({ type: "tool_result", name, result });
       try {
         await fetch(`${this.baseUrl}/tool-result`, {
           method: "POST",
@@ -411,27 +484,31 @@ class CompanionConnection {
         });
       } catch (e) {
         this.log("error", "failed to POST tool-result", { msg: e.message });
-        this.onEvent({ type: "error", message: `failed to send tool result: ${e.message}` });
+        this._emit({ type: "error", message: `failed to send tool result: ${e.message}` });
       }
+    } else if (ev.event === "steered") {
+      // pi accepted the message into the running turn — it is not finished yet.
+      this._emit({ type: "steered", text: ev.data && ev.data.text });
     } else if (ev.event === "session") {
       if (this.onSession && ev.data && ev.data.origin && ev.data.sessionId) {
-        this.onSession(ev.data.origin, ev.data.sessionId);
+        this.onSession(ev.data.origin, ev.data.sessionId, this.provider);
       }
     } else if (ev.event === "turn-end") {
       this.log("info", "turn-end received");
-      if (this.resolveTurn) { this.resolveTurn(); this.resolveTurn = null; }
+      this._resolveTurns();
     } else if (ev.event === "error") {
       this.log("error", "companion error event", ev.data);
-      this.onEvent({ type: "error", message: ev.data.message });
-      if (this.resolveTurn) { this.resolveTurn(); this.resolveTurn = null; }
+      this._emit({ type: "error", message: ev.data.message });
+      this._resolveTurns();
     }
   }
 
   async sendUserTurn(text, ctx, opts = {}) {
     await this.ensureConnected();
     this.ctx = ctx;
+    this.provider = opts.provider;
     this.log("info", "sending user turn", { textLen: text.length, origin: ctx.origin, url: ctx.url, hasSession: !!opts.sessionId });
-    const done = new Promise((res) => { this.resolveTurn = res; });
+    const done = new Promise((res) => { this.pendingTurns.add(res); this.resolveTurn = res; });
     const r = await fetch(`${this.baseUrl}/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -442,11 +519,22 @@ class CompanionConnection {
         sessionId: opts.sessionId || null,
         reset: !!opts.reset,
         model: opts.model || null,
+        provider: opts.provider || null,
+        cursorApiKey: opts.cursorApiKey || null,
       }),
     });
     if (!r.ok) {
       this.log("error", "chat POST failed", { status: r.status });
       throw new Error(`companion /chat returned HTTP ${r.status}`);
+    }
+    let body = null;
+    try { body = await r.json(); } catch {}
+    if (body && body.steered) {
+      // pi merged this message into the turn that is already running. There is
+      // no separate turn-end for it — resolve now so the UI unlocks.
+      this.log("info", "message steered into running pi turn");
+      this._resolveTurns();
+      return;
     }
     await done;
     this.log("info", "user turn complete");
@@ -459,11 +547,82 @@ class CompanionConnection {
   }
 
   close() {
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.abort) try { this.abort.abort(); } catch {}
     if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
     this.connected = false;
   }
 }
+
+const sharedBridge = new CompanionConnection("http://127.0.0.1:7878");
+const BRIDGE_ALARM = "monkey-mcp-keepalive";
+
+async function syncBackgroundBridge({ force = false } = {}) {
+  const enabled = await getMcpBridgeEnabled();
+  const url = await getCompanionUrl();
+  sharedBridge.setBaseUrl(url);
+  if (!enabled) {
+    if (sharedBridge.pendingTurns.size === 0) sharedBridge.close();
+    return { enabled: false, connected: false, url };
+  }
+  if (force) {
+    sharedBridge.close();
+  }
+  try {
+    await sharedBridge.ensureConnected({ quiet: !force });
+  } catch {
+    scheduleBridgeReconnect();
+  }
+  return {
+    enabled: true,
+    connected: sharedBridge.connected,
+    url: sharedBridge.baseUrl,
+    lastError: sharedBridge.lastError,
+  };
+}
+
+function scheduleBridgeReconnect() {
+  if (sharedBridge.reconnectTimer || sharedBridge.connected) return;
+  const delay = sharedBridge.backoffMs;
+  sharedBridge.backoffMs = Math.min(sharedBridge.backoffMs * 2, 30000);
+  sharedBridge.reconnectTimer = setTimeout(() => {
+    sharedBridge.reconnectTimer = null;
+    syncBackgroundBridge().catch(() => {});
+  }, delay);
+}
+
+function ensureBridgeAlarm() {
+  if (!chrome.alarms) return;
+  chrome.alarms.create(BRIDGE_ALARM, { periodInMinutes: 0.5 });
+}
+
+if (chrome.alarms) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === BRIDGE_ALARM) {
+      syncBackgroundBridge().catch(() => {});
+    }
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  ensureBridgeAlarm();
+  syncBackgroundBridge().catch(() => {});
+});
+chrome.runtime.onStartup.addListener(() => {
+  ensureBridgeAlarm();
+  syncBackgroundBridge().catch(() => {});
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes[STORAGE_KEY]) return;
+  const prev = changes[STORAGE_KEY].oldValue || {};
+  const next = changes[STORAGE_KEY].newValue || {};
+  if (prev.companionUrl !== next.companionUrl || prev.mcpBridgeEnabled !== next.mcpBridgeEnabled) {
+    syncBackgroundBridge({ force: true }).catch(() => {});
+  }
+});
+
+ensureBridgeAlarm();
+syncBackgroundBridge().catch(() => {});
 
 function parseSse(raw) {
   let event = "message";
@@ -510,10 +669,13 @@ chrome.runtime.onConnect.addListener((port) => {
   /** @type {Map<string, string>} */
   let sessionByOrigin = new Map();
   loadSessions().then((m) => { sessionByOrigin = m; });
-  let companion = null;
 
-  port.onDisconnect.addListener(() => {
-    if (companion) companion.close();
+  port.onDisconnect.addListener(async () => {
+    sharedBridge.onEvent = null;
+    sharedBridge.onSession = null;
+    sharedBridge.ctx = null;
+    const keepBridge = await getMcpBridgeEnabled().catch(() => true);
+    if (!keepBridge) sharedBridge.close();
   });
 
   port.onMessage.addListener(async (msg) => {
@@ -530,30 +692,42 @@ chrome.runtime.onConnect.addListener((port) => {
         const origin = originOf(tab.url);
         const ctx = { tabId: tab.id, origin, url: tab.url };
         const authMode = await getAuthMode();
+        const state = await readMonkeyState();
+        const provider = authMode === "companion" ? await getCompanionProvider() : null;
+        const model = resolveRequestModel(state, msg.model);
         // Tag every event with the origin the turn started on, so the side panel
         // can route it to the right transcript even if the user switches tabs.
-        const onEvent = (ev) => port.postMessage({ ...ev, origin });
+        const onEvent = (ev) => {
+          try { port.postMessage({ ...ev, origin }); } catch {}
+        };
 
         if (authMode === "companion") {
-          if (!companion) {
-            companion = new CompanionConnection(
-              await getCompanionUrl(),
-              onEvent,
-              (sessOrigin, sessId) => {
-                sessionByOrigin.set(sessOrigin, sessId);
-                saveSessions(sessionByOrigin);
-              }
+          sharedBridge.setBaseUrl(await getCompanionUrl());
+          sharedBridge.onEvent = onEvent;
+          sharedBridge.onSession = (sessOrigin, sessId, runtime) => {
+            if (runtime === "codex") {
+              try { port.postMessage({ type: "codex_session", origin: sessOrigin, sessionId: sessId }); } catch {}
+              return;
+            }
+            sessionByOrigin.set(runtime + "|" + sessOrigin, sessId);
+            saveSessions(sessionByOrigin);
+          };
+          // Cursor-only tokens ("auto", "composer-*", …) must never reach a
+          // Claude backend. The pi runtime accepts them — "auto" is its default.
+          if (provider === "claude_code" && isCursorOnlyModel(model)) {
+            throw new Error(
+              `Model "${model}" is for Cursor SDK only. Switch provider to Cursor SDK, or pick opus/sonnet/haiku.`
             );
-          } else {
-            companion.onEvent = onEvent;
           }
-          await companion.sendUserTurn(msg.text, ctx, {
-            sessionId: sessionByOrigin.get(origin) || null,
-            model: msg.model || (await getModel()),
+          await sharedBridge.sendUserTurn(msg.text, ctx, {
+            sessionId: provider === "codex" ? msg.codexSessionId || null : sessionByOrigin.get(provider + "|" + origin) || null,
+            model,
+            provider,
+            cursorApiKey: provider === "cursor" ? await getCursorApiKey() : null,
           });
         } else {
           const prev = historyByOrigin.get(origin);
-          const next = await agentTurnApi({ userText: msg.text, history: prev, onEvent, ctx, modelOverride: msg.model });
+          const next = await agentTurnApi({ userText: msg.text, history: prev, onEvent, ctx, modelOverride: model });
           historyByOrigin.set(origin, next);
         }
         port.postMessage({ type: "done", origin });
@@ -566,7 +740,9 @@ chrome.runtime.onConnect.addListener((port) => {
       const origin = tab && tab.url ? originOf(tab.url) : null;
       if (origin) {
         historyByOrigin.delete(origin);
-        sessionByOrigin.delete(origin);
+        for (const key of sessionByOrigin.keys()) {
+          if (key === origin || key.endsWith("|" + origin)) sessionByOrigin.delete(key);
+        }
         saveSessions(sessionByOrigin);
       }
       port.postMessage({ type: "reset_ok", origin });
@@ -583,6 +759,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       } else if (msg.type === "active-tab/origin") {
         const tab = await getActiveTab();
         sendResponse({ origin: tab ? originOf(tab.url) : null, url: tab && tab.url });
+      } else if (msg.type === "bridge/status") {
+        sendResponse({
+          enabled: await getMcpBridgeEnabled(),
+          connected: sharedBridge.connected,
+          url: sharedBridge.baseUrl,
+          lastError: sharedBridge.lastError,
+        });
+      } else if (msg.type === "bridge/reconnect") {
+        const status = await syncBackgroundBridge({ force: true });
+        sendResponse(status);
       } else {
         sendResponse({ error: "unknown message " + msg.type });
       }

@@ -220,6 +220,16 @@
         } else if (msg.type === "patch/reload") {
           location.reload();
           sendResponse({ ok: true });
+        } else if (msg.type === "control/click") {
+          sendResponse({ ok: true, result: await controlClick(msg.opts || {}) });
+        } else if (msg.type === "control/type") {
+          sendResponse({ ok: true, result: await controlType(msg.opts || {}) });
+        } else if (msg.type === "control/press_key") {
+          sendResponse({ ok: true, result: await controlPressKey(msg.opts || {}) });
+        } else if (msg.type === "control/scroll") {
+          sendResponse({ ok: true, result: await controlScroll(msg.opts || {}) });
+        } else if (msg.type === "control/wait_for") {
+          sendResponse({ ok: true, result: await controlWaitFor(msg.opts || {}) });
         } else {
           sendResponse({ ok: false, error: "unknown message" });
         }
@@ -287,6 +297,288 @@
         Array.from(el.attributes).slice(0, 12).map((a) => [a.name, a.value])
       ),
     }));
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function describeEl(el) {
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    return {
+      tag: el.tagName ? el.tagName.toLowerCase() : null,
+      id: el.id || null,
+      text: (el.innerText || el.textContent || "").trim().slice(0, 120),
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  }
+
+  function findByText(text, index = 0) {
+    const needle = String(text || "").trim().toLowerCase();
+    if (!needle) return null;
+    const interactive = Array.from(
+      document.querySelectorAll(
+        'a, button, [role="button"], [role="link"], [role="menuitem"], [role="tab"], input[type="submit"], input[type="button"], label, summary'
+      )
+    );
+    const matchesInteractive = interactive.filter((el) => {
+      if (!isElementVisible(el)) return false;
+      const t = (el.innerText || el.textContent || el.getAttribute("aria-label") || el.value || "")
+        .trim()
+        .toLowerCase();
+      return t.includes(needle);
+    });
+    if (matchesInteractive[index]) return matchesInteractive[index];
+
+    const all = Array.from(document.querySelectorAll("body *")).filter((el) => {
+      if (!isElementVisible(el)) return false;
+      if (["script", "style", "noscript"].includes(el.tagName.toLowerCase())) return false;
+      const t = (el.innerText || el.textContent || "").trim().toLowerCase();
+      if (!t.includes(needle)) return false;
+      // Prefer deepest matching element so we don't click a huge wrapper div.
+      return !Array.from(el.children).some((child) =>
+        (child.innerText || child.textContent || "").trim().toLowerCase().includes(needle)
+      );
+    });
+    return all[index] || null;
+  }
+
+  async function controlClick({ selector, text, x, y, index = 0 } = {}) {
+    let el = null;
+    let clientX = x;
+    let clientY = y;
+
+    if (selector) {
+      const els = Array.from(document.querySelectorAll(selector));
+      el = els[index] || null;
+      if (!el) return { error: `No element matched selector "${selector}" (index ${index})` };
+    } else if (text) {
+      el = findByText(text, index);
+      if (!el) return { error: `No visible element matched text "${text}" (index ${index})` };
+    } else if (typeof x === "number" && typeof y === "number") {
+      el = document.elementFromPoint(x, y);
+      if (!el) return { error: `No element found at (${x}, ${y})` };
+    } else {
+      return { error: "click requires one of: selector, text, or x & y" };
+    }
+
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch {}
+    await new Promise((r) => setTimeout(r, 30));
+
+    const rect = el.getBoundingClientRect();
+    if (typeof clientX !== "number") clientX = rect.left + rect.width / 2;
+    if (typeof clientY !== "number") clientY = rect.top + rect.height / 2;
+
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch {}
+    }
+
+    const evtInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX,
+      clientY,
+      button: 0,
+      buttons: 1,
+    };
+    try { el.dispatchEvent(new PointerEvent("pointerdown", evtInit)); } catch {}
+    el.dispatchEvent(new MouseEvent("mousedown", evtInit));
+    try { el.dispatchEvent(new PointerEvent("pointerup", { ...evtInit, buttons: 0 })); } catch {}
+    el.dispatchEvent(new MouseEvent("mouseup", { ...evtInit, buttons: 0 }));
+    if (typeof el.click === "function") {
+      el.click();
+    } else {
+      el.dispatchEvent(new MouseEvent("click", { ...evtInit, buttons: 0 }));
+    }
+
+    return { ok: true, target: describeEl(el) };
+  }
+
+  function setNativeInputValue(el, value) {
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const proto =
+      tag === "textarea"
+        ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+        : tag === "input"
+        ? window.HTMLInputElement && window.HTMLInputElement.prototype
+        : null;
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && typeof desc.set === "function") {
+      desc.set.call(el, value);
+    } else if ("value" in el) {
+      el.value = value;
+    } else if (el.isContentEditable) {
+      el.textContent = value;
+    }
+  }
+
+  async function controlType({ selector, text = "", clear = true, submit = false } = {}) {
+    if (!selector) return { error: "type requires a selector" };
+    const el = document.querySelector(selector);
+    if (!el) return { error: `No element matched selector "${selector}"` };
+
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch {}
+    if (typeof el.focus === "function") el.focus();
+
+    const current = el.isContentEditable ? (el.textContent || "") : ("value" in el ? String(el.value || "") : "");
+    const nextValue = clear ? String(text) : current + String(text);
+
+    if (el.isContentEditable) {
+      if (clear) el.textContent = "";
+      try {
+        document.execCommand("insertText", false, String(text));
+      } catch {
+        el.textContent = nextValue;
+      }
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: String(text), inputType: "insertText" }));
+    } else {
+      setNativeInputValue(el, nextValue);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: String(text), inputType: "insertText" }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    if (submit) {
+      await controlPressKey({ key: "Enter", selector });
+      if (el.form && typeof el.form.requestSubmit === "function") {
+        try { el.form.requestSubmit(); } catch {}
+      }
+    }
+
+    return {
+      ok: true,
+      target: describeEl(el),
+      valueLength: nextValue.length,
+      submitted: !!submit,
+    };
+  }
+
+  async function controlPressKey({ key, selector, ctrl = false, shift = false, alt = false, meta = false } = {}) {
+    if (!key) return { error: "press_key requires a key" };
+    let target = selector ? document.querySelector(selector) : document.activeElement || document.body;
+    if (selector && !target) return { error: `No element matched selector "${selector}"` };
+    if (selector && typeof target.focus === "function") target.focus();
+
+    const init = {
+      key,
+      code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      ctrlKey: !!ctrl,
+      shiftKey: !!shift,
+      altKey: !!alt,
+      metaKey: !!meta,
+    };
+    target.dispatchEvent(new KeyboardEvent("keydown", init));
+    target.dispatchEvent(new KeyboardEvent("keypress", init));
+    target.dispatchEvent(new KeyboardEvent("keyup", init));
+    return { ok: true, key, target: describeEl(target) };
+  }
+
+  async function controlScroll({ selector, x, y, deltaX, deltaY, position } = {}) {
+    if (selector) {
+      const el = document.querySelector(selector);
+      if (!el) return { error: `No element matched selector "${selector}"` };
+      if (position === "top") {
+        el.scrollTop = 0;
+      } else if (position === "bottom") {
+        el.scrollTop = el.scrollHeight;
+      } else if (typeof x === "number" || typeof y === "number") {
+        el.scrollTo(typeof x === "number" ? x : el.scrollLeft, typeof y === "number" ? y : el.scrollTop);
+      } else if (typeof deltaX === "number" || typeof deltaY === "number") {
+        el.scrollBy(deltaX || 0, deltaY || 0);
+      } else {
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+      return { ok: true, scrollX: el.scrollLeft, scrollY: el.scrollTop, target: describeEl(el) };
+    }
+
+    if (position === "top") {
+      window.scrollTo(0, 0);
+    } else if (position === "bottom") {
+      window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight || 0);
+    } else if (typeof x === "number" || typeof y === "number") {
+      window.scrollTo(typeof x === "number" ? x : window.scrollX, typeof y === "number" ? y : window.scrollY);
+    } else {
+      window.scrollBy(deltaX || 0, deltaY !== undefined ? deltaY : 600);
+    }
+    return {
+      ok: true,
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY),
+      scrollHeight: document.documentElement.scrollHeight || 0,
+    };
+  }
+
+  async function controlWaitFor({ selector, text, state = "attached", timeoutMs = 10000 } = {}) {
+    if (!selector && !text) return { error: "wait_for requires selector or text" };
+    const deadline = Date.now() + Math.max(100, Math.min(timeoutMs || 10000, 60000));
+
+    const check = () => {
+      if (selector) {
+        const el = document.querySelector(selector);
+        if (state === "hidden") return !el || !isElementVisible(el) ? { matched: true } : null;
+        if (state === "visible") return el && isElementVisible(el) ? { matched: true, target: describeEl(el) } : null;
+        return el ? { matched: true, target: describeEl(el) } : null;
+      }
+      const needle = String(text).toLowerCase();
+      const bodyText = (document.body ? document.body.innerText || document.body.textContent : "") || "";
+      const hasText = bodyText.toLowerCase().includes(needle);
+      if (state === "hidden") return !hasText ? { matched: true } : null;
+      return hasText ? { matched: true, text } : null;
+    };
+
+    const immediate = check();
+    if (immediate) return { ok: true, ...immediate, waitedMs: 0 };
+
+    const start = Date.now();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (res) => {
+        if (done) return;
+        done = true;
+        observer.disconnect();
+        clearInterval(poll);
+        resolve(res);
+      };
+      const tick = () => {
+        const hit = check();
+        if (hit) finish({ ok: true, ...hit, waitedMs: Date.now() - start });
+        else if (Date.now() >= deadline) {
+          finish({
+            error: `Timed out after ${timeoutMs}ms waiting for ${selector ? `selector "${selector}"` : `text "${text}"`} (${state})`,
+          });
+        }
+      };
+      const observer = new MutationObserver(tick);
+      try {
+        observer.observe(document.documentElement || document, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+      } catch {}
+      const poll = setInterval(tick, 150);
+    });
   }
 
   // Kick things off.

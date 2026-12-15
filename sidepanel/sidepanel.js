@@ -1,6 +1,9 @@
+import { modelSelectorContext, pickStoredModel } from "../lib/models.js";
+
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
 const inputEl = $("input");
+const working = $("working");
 const sendBtn = $("send");
 const resetBtn = $("reset");
 const settingsBtn = $("settings");
@@ -8,23 +11,103 @@ const originEl = $("origin");
 const patchesEl = $("patches");
 const modelEl = $("model");
 
-// Persist the chosen model so it survives panel close/reopen.
-(async () => {
+function renderModelOptions(models, selected) {
+  modelEl.innerHTML = "";
+  if (!models.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Loading models…";
+    modelEl.appendChild(opt);
+    modelEl.disabled = true;
+    return;
+  }
+  modelEl.disabled = false;
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.value;
+    opt.textContent = m.label;
+    modelEl.appendChild(opt);
+  }
+  modelEl.value = pickStoredModel(selected, models);
+}
+
+async function syncModelSelector() {
   const s = await chrome.storage.local.get("monkey.v1");
-  const stored = (s["monkey.v1"] && s["monkey.v1"].uiModel) || null;
-  if (stored && [...modelEl.options].some((o) => o.value === stored)) modelEl.value = stored;
-})();
+  const state = s["monkey.v1"] || {};
+  let cursorModels = null;
+  let piModels = null;
+  let codexModels = null;
+  const authMode = state.authMode || "apiKey";
+  const provider = state.companionProvider || "claude_code";
+  const base = (state.companionUrl || "http://127.0.0.1:7878").replace(/\/$/, "");
+  const nextBase = authMode === "companion" && provider === "codex" ? base : "";
+  if (nextBase !== historyBase) {
+    historyBase = nextBase;
+    transcriptsByOrigin.clear();
+    assistantBubbleByOrigin.clear();
+    logEl.replaceChildren();
+    refreshHistory();
+  }
+  if (authMode === "companion" && provider === "cursor") {
+    try {
+      const r = await fetch(`${base}/models`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cursorApiKey: state.cursorApiKey || "" }),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        if (Array.isArray(j.models) && j.models.length) cursorModels = j.models;
+      }
+    } catch {}
+  }
+  if (authMode === "companion" && (provider === "pi" || provider === "codex")) {
+    try {
+      const r = await fetch(`${base}/models`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider }),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        if (Array.isArray(j.models) && j.models.length) {
+          if (provider === "codex") codexModels = j.models;
+          else piModels = j.models;
+        }
+      }
+    } catch {}
+  }
+  const ctx = modelSelectorContext(state, cursorModels, piModels, codexModels);
+  renderModelOptions(ctx.models, ctx.selected);
+  modelEl.title =
+    ctx.kind === "cursor" ? "Cursor model" :
+    ctx.kind === "codex" ? "Codex model" :
+    ctx.kind === "pi" ? "pi model (provider/model)" :
+    "Claude model";
+
+  const fixed = modelEl.value;
+  if (fixed && fixed !== state[ctx.storageKey] && (ctx.kind !== "codex" || codexModels)) {
+    state[ctx.storageKey] = fixed;
+    state.uiModel = fixed;
+    await chrome.storage.local.set({ "monkey.v1": state });
+  }
+}
+
+syncModelSelector();
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes["monkey.v1"]) syncModelSelector();
+});
+
 modelEl.addEventListener("change", async () => {
   const s = await chrome.storage.local.get("monkey.v1");
   const state = s["monkey.v1"] || { patches: {} };
+  const ctx = modelSelectorContext(state);
+  state[ctx.storageKey] = modelEl.value;
   state.uiModel = modelEl.value;
   await chrome.storage.local.set({ "monkey.v1": state });
 });
 
 function selectedModel() {
-  // For companion mode, alias names ("opus"/"sonnet"/"haiku") are what the SDK
-  // expects. The background passes this verbatim; the API-mode dropdown in
-  // Options remains the source of truth for raw Claude API IDs.
   return modelEl.value;
 }
 
@@ -35,6 +118,11 @@ function connectPort() {
   port = chrome.runtime.connect({ name: "monkey-chat" });
   port.onMessage.addListener(handlePortMessage);
   port.onDisconnect.addListener(() => {
+    if (busyOrigin) {
+      addMsgFor(busyOrigin, "error", "Background connection lost. Please retry.");
+      busyOrigin = null;
+      setBusy(false);
+    }
     port = null; // will reconnect on next ensurePort()
   });
 }
@@ -57,10 +145,85 @@ const transcriptsByOrigin = new Map();
 const assistantBubbleByOrigin = new Map();
 let busyOrigin = null; // which origin has an in-flight turn (locks the send button)
 
+const historyBar = $("history-bar");
+const historyPicker = $("history");
+const sessionIds = new Map();
+let sessions = [];
+let historyBase = "";
+let historyRequest = 0;
+let loadingHistory = false;
+
+function rememberSession(origin, id) {
+  sessionIds.set(origin, id);
+  chrome.storage.local.set({ ["monkey.codex." + origin]: id });
+}
+
+function showSession(id) {
+  const thread = sessions.find(t => t.id === id);
+  historyPicker.value = thread?.id || "";
+  transcriptsByOrigin.delete(currentOrigin);
+  assistantBubbleByOrigin.delete(currentOrigin);
+  logEl.replaceChildren();
+  for (const { role, text } of thread?.messages || []) addMsgFor(currentOrigin, role, text);
+}
+
+historyPicker.addEventListener("change", () => {
+  rememberSession(currentOrigin, historyPicker.value);
+  showSession(historyPicker.value);
+});
+
+async function refreshHistory(restore = true) {
+  const origin = currentOrigin;
+  const request = ++historyRequest;
+  historyBar.hidden = !historyBase || !origin;
+  loadingHistory = !historyBar.hidden && restore;
+  setBusy(!!busyOrigin && busyOrigin === origin);
+  if (historyBar.hidden) return;
+  historyPicker.replaceChildren(new Option("Loading conversations…", ""));
+  historyPicker.disabled = true;
+  try {
+    const key = "monkey.codex." + origin;
+    const [stored, response] = await Promise.all([
+      chrome.storage.local.get(key),
+      fetch(historyBase + "/codex/history", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ origin }), signal: AbortSignal.timeout(8000),
+      }),
+    ]);
+    if (!response.ok) throw new Error("History unavailable");
+    const data = await response.json();
+    if (request !== historyRequest) return;
+    sessions = data.sessions;
+    historyPicker.replaceChildren(new Option("New conversation", ""));
+    for (const thread of sessions) {
+      const date = new Date(thread.updated).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      historyPicker.add(new Option(`${date} · ${thread.title}`, thread.id));
+    }
+    const selected = sessionIds.get(origin) ?? stored[key] ?? sessions[0]?.id ?? "";
+    const id = sessions.some(t => t.id === selected) ? selected : "";
+    historyPicker.value = id;
+    if (restore && busyOrigin !== origin) {
+      sessionIds.set(origin, id);
+      showSession(id);
+    }
+  } catch {
+    if (request === historyRequest) historyPicker.replaceChildren(new Option("History unavailable", ""));
+  } finally {
+    if (request === historyRequest) {
+      loadingHistory = false;
+      setBusy(!!busyOrigin && busyOrigin === origin);
+    }
+  }
+}
+
 settingsBtn.addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 resetBtn.addEventListener("click", () => {
   if (currentOrigin) {
+    if (historyBase) {
+      rememberSession(currentOrigin, "");
+      historyPicker.value = "";
+    }
     transcriptsByOrigin.delete(currentOrigin);
     assistantBubbleByOrigin.delete(currentOrigin);
   }
@@ -69,22 +232,32 @@ resetBtn.addEventListener("click", () => {
 });
 
 sendBtn.addEventListener("click", send);
+inputEl.addEventListener("input", resizeInput);
 inputEl.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+  if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    send();
+  } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
     send();
   }
 });
 
+function resizeInput() {
+  inputEl.style.height = "auto";
+  inputEl.style.height = `${Math.min(inputEl.scrollHeight, 140)}px`;
+}
+
 function send() {
   const text = inputEl.value.trim();
-  if (!text || !currentOrigin) return;
+  if (!text || !currentOrigin || loadingHistory || (historyBase && busyOrigin)) return;
   inputEl.value = "";
+  resizeInput();
   addMsgFor(currentOrigin, "user", text);
   assistantBubbleByOrigin.delete(currentOrigin);
   busyOrigin = currentOrigin;
   setBusy(true);
-  const payload = { type: "user", text, model: selectedModel() };
+  const payload = { type: "user", text, model: selectedModel(), codexSessionId: sessionIds.get(currentOrigin) || null };
   try {
     ensurePort().postMessage(payload);
   } catch (e) {
@@ -99,8 +272,12 @@ function send() {
 }
 
 function setBusy(busy) {
-  sendBtn.disabled = busy;
-  sendBtn.textContent = busy ? "…" : "Send";
+  working.hidden = !busy;
+  if (!busy || !working.textContent) working.textContent = busy ? "Working…" : "";
+  historyPicker.disabled = resetBtn.disabled = !!busyOrigin || loadingHistory;
+  sendBtn.disabled = busy || loadingHistory || (!!historyBase && !!busyOrigin);
+  sendBtn.classList.toggle("is-busy", busy);
+  sendBtn.setAttribute("aria-label", busy ? "Sending…" : "Send");
 }
 
 // Append a message to a specific origin's transcript. If that origin is
@@ -126,15 +303,24 @@ function handlePortMessage(ev) {
   const origin = ev.origin || currentOrigin;
   if (!origin) return;
 
-  if (ev.type === "thinking") {
-    // nothing visible
+  if (origin === busyOrigin && origin === currentOrigin) {
+    if (ev.type === "tool_use") working.textContent = `Running ${ev.name}…`;
+    if (ev.type === "tool_result") working.textContent = "Working…";
+  }
+  if (ev.type === "codex_session") {
+    rememberSession(origin, ev.sessionId);
   } else if (ev.type === "assistant_text") {
+    const chunk = ev.text ?? "";
+    if (!chunk) return;
     let bubble = assistantBubbleByOrigin.get(origin);
     if (!bubble) {
-      bubble = addMsgFor(origin, "assistant", ev.text);
+      bubble = addMsgFor(origin, "assistant", chunk);
       assistantBubbleByOrigin.set(origin, bubble);
     } else {
-      bubble.textContent += "\n" + ev.text;
+      const cur = bubble.textContent;
+      // SDK may send cumulative snapshots or incremental deltas — never join with newlines.
+      if (chunk.startsWith(cur)) bubble.textContent = chunk;
+      else if (!cur.endsWith(chunk)) bubble.textContent = cur + chunk;
       if (origin === currentOrigin) logEl.scrollTop = logEl.scrollHeight;
     }
   } else if (ev.type === "tool_use") {
@@ -142,8 +328,11 @@ function handlePortMessage(ev) {
     assistantBubbleByOrigin.delete(origin);
   } else if (ev.type === "tool_result") {
     addMsgFor(origin, "tool", `← ${ev.name}: ${truncate(JSON.stringify(ev.result), 240)}`);
+  } else if (ev.type === "steered") {
+    addMsgFor(origin, "tool", `↩ queued into the running turn${ev.text ? ": " + truncate(ev.text, 80) : ""}`);
   } else if (ev.type === "done") {
     if (busyOrigin === origin) { busyOrigin = null; setBusy(false); }
+    if (historyBase && origin === currentOrigin) refreshHistory(false);
     refreshPatches();
   } else if (ev.type === "error") {
     addMsgFor(origin, "error", ev.message);
@@ -165,11 +354,12 @@ async function refreshContext() {
   const newOrigin = (res && res.origin) || null;
   if (newOrigin !== currentOrigin) {
     swapTranscript(newOrigin);
+    currentOrigin = newOrigin;
+    refreshHistory();
   }
-  currentOrigin = newOrigin;
   originEl.textContent = currentOrigin || "(no active page)";
   // If a turn is in flight on the visible origin, keep the input locked.
-  setBusy(busyOrigin === currentOrigin);
+  setBusy(!!busyOrigin && busyOrigin === currentOrigin);
   await refreshPatches();
 }
 
