@@ -1,5 +1,7 @@
 # Monkey
 
+**Website: https://monkey-patches.h0st.cloud** · MIT licensed
+
 A Chrome extension that lets you rewrite any website with an AI agent. The agent inspects the live page (DOM + network), writes a patch, and persists it keyed to the origin — so on every future visit the rewrite is reapplied at `document_start`, before you see the original.
 
 ## Status
@@ -141,3 +143,7 @@ icons/                     placeholder icons
 Open a patch in the side panel and click **Publish** to share it on [Monkey Hub](https://monkey-patches.h0st.cloud) (source: [xinxiaotech/monkey-hub](https://github.com/xinxiaotech/monkey-hub)). Only the site, kind, description and code/CSS are sent, after you confirm, and the patch must fit in 10 KB. The hub's edit token is kept on the local patch so **Update on Hub** works later.
 
 On the hub, **Install in Monkey** opens an install page inside the extension that shows the full code and target site; nothing is saved until you click Install there. Installed patches get a fresh local id. Patches never run on the hub site itself.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
