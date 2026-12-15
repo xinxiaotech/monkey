@@ -16,6 +16,7 @@ import {
   getMcpBridgeEnabled,
 } from "./lib/storage.js";
 import { resolveRequestModel, isCursorOnlyModel } from "./lib/models.js";
+import { HUB_ORIGIN } from "./lib/hub.js";
 
 const STORAGE_KEY = "monkey.v1";
 
@@ -52,6 +53,7 @@ async function buildDesiredRegistrations() {
   const all = await readAllPatches();
   const desired = [];
   for (const [origin, patches] of Object.entries(all)) {
+    if (origin === HUB_ORIGIN) continue; // never run patches on the hub, so none can drive its install button
     for (const p of patches) {
       if (p.kind !== "scriptMain" || p.enabled === false || !p.code) continue;
       // Origin → match pattern. e.g. https://x.com → https://x.com/*
@@ -756,6 +758,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg.type === "patches/get") {
         const patches = await getPatches(msg.origin);
         sendResponse({ patches });
+      } else if (msg.type === "hub/open-install") {
+        // Only the hub's own content script may ask; the install page re-fetches and asks the user.
+        const fromHub = _sender.url && new URL(_sender.url).origin === HUB_ORIGIN;
+        if (!fromHub || !/^[A-Za-z0-9_-]{1,32}$/.test(String(msg.id))) {
+          sendResponse({ error: "not allowed" });
+        } else {
+          await chrome.tabs.create({ url: chrome.runtime.getURL("install/install.html?id=" + encodeURIComponent(msg.id)) });
+          sendResponse({ ok: true });
+        }
       } else if (msg.type === "active-tab/origin") {
         const tab = await getActiveTab();
         sendResponse({ origin: tab ? originOf(tab.url) : null, url: tab && tab.url });

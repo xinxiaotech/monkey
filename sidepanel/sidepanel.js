@@ -1,4 +1,5 @@
 import { modelSelectorContext, pickStoredModel } from "../lib/models.js";
+import { hubPayload, payloadBytes, MAX_PATCH_BYTES, HUB_URL, HUB_ORIGIN, publishToHub, updateOnHub } from "../lib/hub.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
@@ -463,6 +464,44 @@ const mId = $("m-id");
 const mCopy = $("m-copy");
 const mToggle = $("m-toggle");
 const mDelete = $("m-delete");
+const mPublish = $("m-publish");
+
+// Publish (or update) one patch on Monkey Hub. Sends only origin/kind/description/code/css,
+// after the user has seen exactly that. Keeps the returned edit token on the local patch.
+async function publishPatch(p) {
+  const origin = currentOrigin;
+  if (!origin || origin === HUB_ORIGIN) return;
+  const payload = hubPayload(origin, p);
+  const size = payloadBytes(payload);
+  if (size > MAX_PATCH_BYTES) {
+    alert(`This patch is ${size} bytes. Monkey Hub only accepts patches up to ${MAX_PATCH_BYTES} bytes (10 KB), counting description, code and CSS.`);
+    return;
+  }
+  const verb = p.hub ? "Update" : "Publish";
+  const body = payload.kind === "style" ? payload.css : payload.code;
+  const ok = confirm(
+    `${verb} this patch publicly on ${HUB_URL}? Anyone will be able to see and install it.\n\n` +
+    `Site: ${origin}\nKind: ${payload.kind}\nDescription: ${payload.description}\nSize: ${size} bytes\n\n` +
+    `Check the code has no passwords, tokens or personal data:\n\n${body.length > 1500 ? body.slice(0, 1500) + "\n…" : body}`
+  );
+  if (!ok) return;
+  mPublish.disabled = true;
+  try {
+    const res = p.hub ? await updateOnHub(p.hub.id, p.hub.token, payload) : await publishToHub(payload);
+    const hub = { id: res.id, url: res.url, token: res.token || p.hub.token };
+    const s = await chrome.storage.local.get("monkey.v1");
+    const state = s["monkey.v1"] || { patches: {} };
+    const item = (state.patches[origin] || []).find((x) => x.id === p.id);
+    if (item) { item.hub = hub; await chrome.storage.local.set({ "monkey.v1": state }); }
+    p.hub = hub;
+    mPublish.textContent = "Update on Hub";
+    chrome.tabs.create({ url: res.url });
+  } catch (e) {
+    alert(`${verb} failed: ${e.message || e}`);
+  } finally {
+    mPublish.disabled = false;
+  }
+}
 
 function openModal(p) {
   mKind.textContent = p.kind;
@@ -474,6 +513,8 @@ function openModal(p) {
     (p.code || "");
   mBody.textContent = body;
   mToggle.textContent = p.enabled === false ? "Enable" : "Disable";
+  mPublish.textContent = p.hub ? "Update on Hub" : "Publish";
+  mPublish.onclick = () => publishPatch(p);
   mCopy.onclick = async () => {
     try {
       await navigator.clipboard.writeText(body);

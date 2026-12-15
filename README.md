@@ -135,3 +135,9 @@ icons/                     placeholder icons
 - `chrome://`, `file://`, and the Web Store are off-limits (Chrome policy).
 - Patches are sandboxed per origin, not per path. If you want different behaviour on `news.ycombinator.com/item` vs the front page, the patch code has to branch on `location.pathname` itself.
 - API key is stored in `chrome.storage.local`, unencrypted. Don't share your browser profile.
+
+## Sharing patches (Monkey Hub)
+
+Open a patch in the side panel and click **Publish** to share it on [Monkey Hub](https://monkey-patches.h0st.cloud) (source: [xinxiaotech/monkey-hub](https://github.com/xinxiaotech/monkey-hub)). Only the site, kind, description and code/CSS are sent, after you confirm, and the patch must fit in 10 KB. The hub's edit token is kept on the local patch so **Update on Hub** works later.
+
+On the hub, **Install in Monkey** opens an install page inside the extension that shows the full code and target site; nothing is saved until you click Install there. Installed patches get a fresh local id. Patches never run on the hub site itself.

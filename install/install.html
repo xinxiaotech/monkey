@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Install patch · Monkey</title>
+<link rel="stylesheet" href="install.css">
+</head>
+<body>
+<main>
+  <p class="label">Install a patch from Monkey Hub</p>
+  <h1 id="title">Loading…</h1>
+  <p id="meta" class="meta"></p>
+  <p id="error" class="error" hidden></p>
+  <div id="review" hidden>
+    <p class="warn" id="warn"></p>
+    <pre id="code" class="code"></pre>
+    <div class="actions">
+      <button id="install" class="btn primary">Install</button>
+      <button id="cancel" class="btn">Cancel</button>
+      <span id="note" class="note"></span>
+    </div>
+  </div>
+</main>
+<script src="install.js" type="module"></script>
+</body>
+</html>

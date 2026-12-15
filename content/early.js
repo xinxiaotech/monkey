@@ -7,6 +7,8 @@
 
 (() => {
   const ORIGIN = location.origin;
+  // Monkey Hub (lib/hub.js HUB_ORIGIN): never apply patches there, so none can drive its install button.
+  if (ORIGIN === "https://monkey-patches.h0st.cloud") return;
   const STORAGE_KEY = "monkey.v1";
   const HIDE_ID = "__monkey_hide_style__";
   // Errors thrown while applying patches on this page load. Inspectable via patch/errors.
